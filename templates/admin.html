@@ -56,12 +56,20 @@
       {% endfor %}
       <div style="margin-top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
         <button id="salesforce-test" type="button" style="border:0;border-radius:8px;background:#3157c8;color:#fff;padding:11px 15px;font-weight:700;cursor:pointer">Testar conexão Salesforce</button>
-        <span id="salesforce-message" class="empty" style="padding:0;margin:0">O teste consulta até 5 Leads pela API REST.</span>
+        <span id="salesforce-message" class="empty" style="padding:0;margin:0">Consulta até 5 Leads pela API REST.</span>
+        <button id="bitrix24-test" type="button" style="border:0;border-radius:8px;background:#263b63;color:#fff;padding:11px 15px;font-weight:700;cursor:pointer">Testar conexão Bitrix24</button>
+        <span id="bitrix24-message" class="empty" style="padding:0;margin:0">Consulta até 5 Leads pela API REST.</span>
       </div>
       <div id="salesforce-results" class="table-wrap" style="display:none;margin-top:16px">
         <table>
           <thead><tr><th>LEAD</th><th>EMPRESA</th><th>E-MAIL</th><th>STATUS</th></tr></thead>
           <tbody id="salesforce-records"></tbody>
+        </table>
+      </div>
+      <div id="bitrix24-results" class="table-wrap" style="display:none;margin-top:16px">
+        <table>
+          <thead><tr><th>ID</th><th>LEAD</th><th>NOME</th><th>EMPRESA</th></tr></thead>
+          <tbody id="bitrix24-records"></tbody>
         </table>
       </div>
     </div>
@@ -108,44 +116,65 @@
 </main>
 <script>
 (() => {
-  const button = document.getElementById("salesforce-test");
-  const message = document.getElementById("salesforce-message");
-  const results = document.getElementById("salesforce-results");
-  const recordsBody = document.getElementById("salesforce-records");
-  if (!button) return;
+  async function testConnector(config) {
+    const button = document.getElementById(config.button);
+    const message = document.getElementById(config.message);
+    const results = document.getElementById(config.results);
+    const body = document.getElementById(config.body);
+    if (!button) return;
 
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    button.textContent = "Testando...";
-    message.textContent = "Autenticando e consultando a Salesforce...";
-    results.style.display = "none";
-    recordsBody.replaceChildren();
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      const original = button.textContent;
+      button.textContent = "Testando...";
+      message.textContent = "Autenticando e consultando registros...";
+      results.style.display = "none";
+      body.replaceChildren();
 
-    try {
-      const response = await fetch("/api/admin/salesforce/test", {
-        method: "POST",
-        headers: { "Accept": "application/json" }
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message || data.detail || "Falha ao testar a conexão.");
+      try {
+        const response = await fetch(config.endpoint, {
+          method: "POST",
+          headers: { "Accept": "application/json" }
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || data.detail || "Falha ao testar a conexão.");
 
-      message.textContent = `Conectado. ${data.total_size} Leads encontrados; ${data.records.length} exibidos.`;
-      for (const lead of data.records) {
-        const tr = document.createElement("tr");
-        for (const value of [lead.name, lead.company, lead.email, lead.status]) {
-          const td = document.createElement("td");
-          td.textContent = value || "—";
-          tr.appendChild(td);
+        message.textContent = `Conectado. ${data.total_size} registros encontrados; ${data.records.length} exibidos.`;
+        for (const record of data.records) {
+          const tr = document.createElement("tr");
+          for (const value of config.columns(record)) {
+            const td = document.createElement("td");
+            td.textContent = value || "—";
+            tr.appendChild(td);
+          }
+          body.appendChild(tr);
         }
-        recordsBody.appendChild(tr);
+        results.style.display = "block";
+      } catch (error) {
+        message.textContent = `Erro: ${error.message}`;
+      } finally {
+        button.disabled = false;
+        button.textContent = original;
       }
-      results.style.display = "block";
-    } catch (error) {
-      message.textContent = `Erro: ${error.message}`;
-    } finally {
-      button.disabled = false;
-      button.textContent = "Testar conexão Salesforce";
-    }
+    });
+  }
+
+  testConnector({
+    button: "salesforce-test",
+    message: "salesforce-message",
+    results: "salesforce-results",
+    body: "salesforce-records",
+    endpoint: "/api/admin/salesforce/test",
+    columns: r => [r.name, r.company, r.email, r.status]
+  });
+
+  testConnector({
+    button: "bitrix24-test",
+    message: "bitrix24-message",
+    results: "bitrix24-results",
+    body: "bitrix24-records",
+    endpoint: "/api/admin/bitrix24/test",
+    columns: r => [r.id, r.title, r.name, r.company]
   });
 })();
 </script>
