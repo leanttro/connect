@@ -54,7 +54,16 @@
         <span class="tag {{ 'ok' if item.status == 'connected' else '' }}">{{ "Conectado" if item.status == "connected" else "Pendente de configuração" }}</span>
       </div>
       {% endfor %}
-      <p class="empty">As credenciais das integrações ainda não foram configuradas. Nenhuma chamada externa é realizada nesta versão.</p>
+      <div style="margin-top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <button id="salesforce-test" type="button" style="border:0;border-radius:8px;background:#3157c8;color:#fff;padding:11px 15px;font-weight:700;cursor:pointer">Testar conexão Salesforce</button>
+        <span id="salesforce-message" class="empty" style="padding:0;margin:0">O teste consulta até 5 Leads pela API REST.</span>
+      </div>
+      <div id="salesforce-results" class="table-wrap" style="display:none;margin-top:16px">
+        <table>
+          <thead><tr><th>LEAD</th><th>EMPRESA</th><th>E-MAIL</th><th>STATUS</th></tr></thead>
+          <tbody id="salesforce-records"></tbody>
+        </table>
+      </div>
     </div>
     <div class="panel">
       <h2>Estado do ambiente</h2>
@@ -97,5 +106,48 @@
     {% endif %}
   </section>
 </main>
+<script>
+(() => {
+  const button = document.getElementById("salesforce-test");
+  const message = document.getElementById("salesforce-message");
+  const results = document.getElementById("salesforce-results");
+  const recordsBody = document.getElementById("salesforce-records");
+  if (!button) return;
+
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.textContent = "Testando...";
+    message.textContent = "Autenticando e consultando a Salesforce...";
+    results.style.display = "none";
+    recordsBody.replaceChildren();
+
+    try {
+      const response = await fetch("/api/admin/salesforce/test", {
+        method: "POST",
+        headers: { "Accept": "application/json" }
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || data.detail || "Falha ao testar a conexão.");
+
+      message.textContent = `Conectado. ${data.total_size} Leads encontrados; ${data.records.length} exibidos.`;
+      for (const lead of data.records) {
+        const tr = document.createElement("tr");
+        for (const value of [lead.name, lead.company, lead.email, lead.status]) {
+          const td = document.createElement("td");
+          td.textContent = value || "—";
+          tr.appendChild(td);
+        }
+        recordsBody.appendChild(tr);
+      }
+      results.style.display = "block";
+    } catch (error) {
+      message.textContent = `Erro: ${error.message}`;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Testar conexão Salesforce";
+    }
+  });
+})();
+</script>
 </body>
 </html>
