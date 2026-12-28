@@ -15,6 +15,8 @@ from fastapi.templating import Jinja2Templates
 
 from integrations.salesforce import SalesforceClient, SalesforceError
 from integrations.bitrix24 import Bitrix24Client, Bitrix24Error
+from data_hub.normalization import DataHubValidationError, normalize_lead
+from data_hub.repository import init_data_hub_schema, list_recent_records, save_normalized_record
 
 
 # =========================================================
@@ -140,6 +142,9 @@ def init_db():
             ON sync_runs(started_at DESC);
             """
         )
+        # Evolução aditiva: cria somente as tabelas do Data Hub, sem recriar
+        # nem apagar as tabelas e os registros já existentes.
+        init_data_hub_schema(db)
 
         db.execute(
             "INSERT OR IGNORE INTO integrations (provider, display_name, status) VALUES (?, ?, ?)",
@@ -230,12 +235,14 @@ def dashboard_data():
             "sync_runs": db.execute("SELECT COUNT(*) FROM sync_runs").fetchone()[0],
             "documents": db.execute("SELECT COUNT(*) FROM documents").fetchone()[0],
             "ml_models": db.execute("SELECT COUNT(*) FROM ml_models").fetchone()[0],
+            "data_hub_records": db.execute("SELECT COUNT(*) FROM data_hub_records").fetchone()[0],
         }
         recent_runs = db.execute(
             """SELECT provider, operation, status, records_read, started_at
                FROM sync_runs ORDER BY id DESC LIMIT 5"""
         ).fetchall()
-    return integrations, counts, recent_runs
+        recent_data_records = list_recent_records(db, limit=50)
+    return integrations, counts, recent_runs, recent_data_records
 
 
 # =========================================================
@@ -244,7 +251,7 @@ def dashboard_data():
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
-    integrations, counts, _ = dashboard_data()
+    integrations, counts, _, _ = dashboard_data()
     return templates.TemplateResponse(
         request=request,
         name="index.html",
@@ -322,7 +329,7 @@ def admin(request: Request):
     if not username:
         return login_redirect()
 
-    integrations, counts, recent_runs = dashboard_data()
+    integrations, counts, recent_runs, recent_data_records = dashboard_data()
     with get_db() as db:
         recent_audit = db.execute(
             """SELECT actor, action, resource_type, details, created_at
@@ -339,6 +346,7 @@ def admin(request: Request):
             "counts": counts,
             "recent_runs": recent_runs,
             "recent_audit": recent_audit,
+            "data_hub_records": recent_data_records,
             "database_path": str(DATABASE_PATH),
         },
     )
@@ -348,8 +356,125 @@ def admin(request: Request):
 def admin_status(request: Request):
     if not current_user(request):
         return JSONResponse({"detail": "Não autenticado."}, status_code=401)
-    integrations, counts, _ = dashboard_data()
+    integrations, counts, _, _ = dashboard_data()
     return {"integrations": [dict(item) for item in integrations], "counts": counts}
+
+
+# =========================================================
+# DATA HUB — IMPORTAÇÃO MANUAL DE LEADS
+# =========================================================
+
+@app.post("/api/admin/data-hub/import")
+def import_data_hub_leads(request: Request):
+    username = current_user(request)
+    if not username:
+        return JSONResponse({"detail": "Não autenticado."}, status_code=401)
+
+    started_at = utc_now()
+    with get_db() as db:
+        cursor = db.execute(
+            """INSERT INTO sync_runs
+               (provider, operation, status, started_at)
+               VALUES (?, ?, ?, ?)""",
+            ("data_hub", "manual_lead_import", "running", started_at),
+        )
+        run_id = cursor.lastrowid
+
+    source_results = {
+        "salesforce": {"records_read": 0, "created": 0, "updated": 0, "skipped": 0, "error": None},
+        "bitrix24": {"records_read": 0, "created": 0, "updated": 0, "skipped": 0, "error": None},
+    }
+    source_clients = (
+        ("salesforce", SalesforceClient, SalesforceError, "get_recent_leads"),
+        ("bitrix24", Bitrix24Client, Bitrix24Error, "list_leads"),
+    )
+    successful_sources = 0
+    validation_errors = []
+
+    for provider, client_class, error_class, method_name in source_clients:
+        try:
+            client = client_class()
+            result = getattr(client, method_name)(limit=100)
+            if provider == "salesforce":
+                records = result.get("records", [])
+            else:
+                records = result.get("result", [])
+            if not isinstance(records, list):
+                raise error_class("A integração retornou uma lista de Leads inválida.")
+            successful_sources += 1
+            source_results[provider]["records_read"] = len(records)
+
+            for raw_record in records:
+                try:
+                    normalized = normalize_lead(provider, raw_record)
+                    with get_db() as db:
+                        outcome = save_normalized_record(db, normalized)
+                    source_results[provider][outcome] += 1
+                except DataHubValidationError as exc:
+                    source_results[provider]["skipped"] += 1
+                    if len(validation_errors) < 10:
+                        validation_errors.append(f"{provider}: {str(exc)}")
+        except error_class as exc:
+            source_results[provider]["error"] = str(exc)[:300]
+
+    totals = {
+        key: sum(result[key] for result in source_results.values())
+        for key in ("records_read", "created", "updated", "skipped")
+    }
+    errors = [
+        f"{provider}: {result['error']}"
+        for provider, result in source_results.items() if result["error"]
+    ] + validation_errors
+
+    if successful_sources == 0:
+        run_status = "error"
+    elif errors:
+        run_status = "partial"
+    else:
+        run_status = "success"
+
+    error_summary = " | ".join(errors)[:1500] if errors else None
+    finished_at = utc_now()
+    with get_db() as db:
+        db.execute(
+            """UPDATE sync_runs
+               SET status=?, records_read=?, records_created=?, records_updated=?,
+                   records_skipped=?, error_message=?, finished_at=?
+               WHERE id=?""",
+            (
+                run_status, totals["records_read"], totals["created"], totals["updated"],
+                totals["skipped"], error_summary, finished_at, run_id,
+            ),
+        )
+        recent_records = list_recent_records(db, limit=50)
+        total_data_hub_records = db.execute("SELECT COUNT(*) FROM data_hub_records").fetchone()[0]
+
+    write_audit(
+        username,
+        "data_hub_manual_lead_import",
+        "data_hub",
+        str(run_id),
+        (
+            f"status={run_status}; read={totals['records_read']}; "
+            f"created={totals['created']}; updated={totals['updated']}; "
+            f"skipped={totals['skipped']}"
+        ),
+    )
+
+    message = {
+        "success": "Importação concluída.",
+        "partial": "Importação concluída parcialmente. Confira os avisos por integração.",
+        "error": "Não foi possível importar Leads de nenhuma integração.",
+    }[run_status]
+    return {
+        "status": run_status,
+        "message": message,
+        "totals": totals,
+        "sources": source_results,
+        "errors": errors,
+        "total_records": total_data_hub_records,
+        "records": recent_records,
+    }
 
 
 # =========================================================
