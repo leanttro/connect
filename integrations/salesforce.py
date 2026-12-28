@@ -1,0 +1,114 @@
+import os
+from urllib.parse import urlencode
+
+import httpx
+
+
+class SalesforceError(Exception):
+    """Erro controlado de comunicação com a Salesforce."""
+
+
+class SalesforceClient:
+    def __init__(self):
+        self.client_id = os.getenv("SALESFORCE_CLIENT_ID", "").strip()
+        self.client_secret = os.getenv("SALESFORCE_CLIENT_SECRET", "").strip()
+        self.instance_url = os.getenv("SALESFORCE_INSTANCE_URL", "").strip().rstrip("/")
+        self.api_version = os.getenv("SALESFORCE_API_VERSION", "v68.0").strip()
+
+        missing = [
+            name for name, value in (
+                ("SALESFORCE_CLIENT_ID", self.client_id),
+                ("SALESFORCE_CLIENT_SECRET", self.client_secret),
+                ("SALESFORCE_INSTANCE_URL", self.instance_url),
+            ) if not value
+        ]
+        if missing:
+            raise SalesforceError(
+                "Variáveis Salesforce ausentes: " + ", ".join(missing)
+            )
+
+        if not self.instance_url.startswith("https://"):
+            raise SalesforceError("SALESFORCE_INSTANCE_URL precisa começar com https://")
+
+        if not self.api_version.startswith("v"):
+            self.api_version = "v" + self.api_version
+
+    def authenticate(self):
+        token_url = f"{self.instance_url}/services/oauth2/token"
+        data = {
+            "grant_type": "client_credentials",
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+        }
+
+        try:
+            response = httpx.post(
+                token_url,
+                data=data,
+                headers={"Accept": "application/json"},
+                timeout=25.0,
+            )
+        except httpx.HTTPError as exc:
+            raise SalesforceError(
+                f"Não foi possível acessar o endpoint OAuth da Salesforce: {exc.__class__.__name__}"
+            ) from exc
+
+        if response.is_error:
+            # Não devolver corpo bruto: pode conter informações sensíveis.
+            try:
+                payload = response.json()
+                message = payload.get("error_description") or payload.get("error") or "Falha OAuth"
+            except ValueError:
+                message = "Falha OAuth (resposta HTTP não reconhecida)"
+            raise SalesforceError(f"Salesforce OAuth HTTP {response.status_code}: {message}")
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise SalesforceError("A Salesforce retornou uma resposta OAuth inválida.") from exc
+
+        access_token = payload.get("access_token")
+        returned_instance = (payload.get("instance_url") or self.instance_url).rstrip("/")
+        if not access_token:
+            raise SalesforceError("A Salesforce não retornou access_token.")
+
+        return access_token, returned_instance
+
+    def query(self, soql: str):
+        access_token, instance_url = self.authenticate()
+        query_url = f"{instance_url}/services/data/{self.api_version}/query/"
+        try:
+            response = httpx.get(
+                query_url,
+                params={"q": soql},
+                headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+                timeout=25.0,
+            )
+        except httpx.HTTPError as exc:
+            raise SalesforceError(
+                f"Falha ao consultar a API Salesforce: {exc.__class__.__name__}"
+            ) from exc
+
+        if response.is_error:
+            try:
+                payload = response.json()
+                if isinstance(payload, list) and payload:
+                    message = payload[0].get("message", "Erro na consulta SOQL")
+                else:
+                    message = payload.get("message", "Erro na consulta SOQL")
+            except (ValueError, AttributeError):
+                message = "Erro na consulta SOQL"
+            raise SalesforceError(f"Salesforce API HTTP {response.status_code}: {message}")
+
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise SalesforceError("A Salesforce retornou JSON inválido na consulta.") from exc
+
+    def get_recent_leads(self, limit: int = 5):
+        limit = max(1, min(int(limit), 50))
+        soql = (
+            "SELECT Id, Name, Company, Email, Phone, Status, CreatedDate "
+            f"FROM Lead ORDER BY CreatedDate DESC LIMIT {limit}"
+        )
+        return self.query(soql)
