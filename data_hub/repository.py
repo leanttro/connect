@@ -27,6 +27,7 @@ CANONICAL_COLUMNS = {
     "quality_flags_json": "TEXT NOT NULL DEFAULT '[]'",
     "quality_score": "INTEGER NOT NULL DEFAULT 100",
     "last_import_run_id": "INTEGER",
+    "display_order": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -74,6 +75,11 @@ def init_data_hub_schema(db):
     for column, sql_type in CANONICAL_COLUMNS.items():
         if column not in existing_columns:
             db.execute(f"ALTER TABLE data_hub_records ADD COLUMN {column} {sql_type}")
+    # Ordem manual da lista administrativa; migração aditiva e segura.
+    if "display_order" not in existing_columns:
+        rows = db.execute("SELECT id FROM data_hub_records ORDER BY updated_at DESC, source, external_id").fetchall()
+        for position, row in enumerate(rows):
+            db.execute("UPDATE data_hub_records SET display_order=? WHERE id=?", (position, row["id"]))
 
 
 def save_normalized_record(db, record, run_id=None):
@@ -116,11 +122,12 @@ def save_normalized_record(db, record, run_id=None):
         )
         return "updated"
 
-    columns = ["id", "entity_type", "source", "external_id"] + fields + ["normalized_at", "created_at", "updated_at"]
+    next_order = db.execute("SELECT COALESCE(MAX(display_order),-1)+1 FROM data_hub_records").fetchone()[0]
+    columns = ["id", "entity_type", "source", "external_id"] + fields + ["display_order", "normalized_at", "created_at", "updated_at"]
     placeholders = ", ".join("?" for _ in columns)
     values = [str(uuid.uuid4()), record["entity_type"], record["source"], record["external_id"]]
     values.extend(values_by_field[field] for field in fields)
-    values.extend([now, now, now])
+    values.extend([next_order, now, now, now])
     db.execute(
         f"INSERT INTO data_hub_records ({', '.join(columns)}) VALUES ({placeholders})",
         values,
@@ -131,7 +138,7 @@ def save_normalized_record(db, record, run_id=None):
 def list_recent_records(db, limit=50):
     rows = db.execute(
         """SELECT * FROM data_hub_records
-           ORDER BY updated_at DESC, source, external_id
+           ORDER BY display_order ASC, updated_at DESC, source, external_id
            LIMIT ?""",
         (max(1, min(int(limit), 200)),),
     ).fetchall()
@@ -216,7 +223,7 @@ def list_records(db, *, source=None, quality=None, search=None, limit=200):
     if search:
         sql+=" AND (name LIKE ? OR email LIKE ? OR company LIKE ? OR external_id LIKE ?)"
         q=f"%{search}%"; args += [q,q,q,q]
-    sql+=" ORDER BY updated_at DESC LIMIT ?"; args.append(max(1,min(int(limit),500)))
+    sql+=" ORDER BY display_order ASC, updated_at DESC LIMIT ?"; args.append(max(1,min(int(limit),500)))
     rows=db.execute(sql,args).fetchall()
     out=[]
     for row in rows:
