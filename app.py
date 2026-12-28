@@ -390,6 +390,8 @@ def import_data_hub_leads(request: Request):
     )
     successful_sources = 0
     validation_errors = []
+    quality_records = 0
+    quality_issue_counts = {}
 
     for provider, client_class, error_class, method_name in source_clients:
         try:
@@ -407,6 +409,11 @@ def import_data_hub_leads(request: Request):
             for raw_record in records:
                 try:
                     normalized = normalize_lead(provider, raw_record)
+                    flags = normalized.get("quality_flags", [])
+                    if flags:
+                        quality_records += 1
+                    for flag in flags:
+                        quality_issue_counts[flag] = quality_issue_counts.get(flag, 0) + 1
                     with get_db() as db:
                         outcome = save_normalized_record(db, normalized)
                     source_results[provider][outcome] += 1
@@ -473,6 +480,10 @@ def import_data_hub_leads(request: Request):
         "sources": source_results,
         "errors": errors,
         "total_records": total_data_hub_records,
+        "quality": {
+            "records_with_issues": quality_records,
+            "issue_counts": quality_issue_counts,
+        },
         "records": recent_records,
     }
 
