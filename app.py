@@ -13,6 +13,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
+from integrations.salesforce import SalesforceClient, SalesforceError
+
 
 # =========================================================
 # CONFIGURAÇÕES
@@ -347,3 +349,87 @@ def admin_status(request: Request):
         return JSONResponse({"detail": "Não autenticado."}, status_code=401)
     integrations, counts, _ = dashboard_data()
     return {"integrations": [dict(item) for item in integrations], "counts": counts}
+
+
+# =========================================================
+# API SALESFORCE (ROTAS ADMINISTRATIVAS)
+# =========================================================
+
+@app.post("/api/admin/salesforce/test")
+def test_salesforce_connection(request: Request):
+    username = current_user(request)
+    if not username:
+        return JSONResponse({"detail": "Não autenticado."}, status_code=401)
+
+    started_at = utc_now()
+    try:
+        client = SalesforceClient()
+        result = client.get_recent_leads(limit=5)
+        records = result.get("records", [])
+        total_size = result.get("totalSize", len(records))
+
+        with get_db() as db:
+            db.execute(
+                """UPDATE integrations
+                   SET status = 'connected', last_checked_at = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE provider = 'salesforce'""",
+                (utc_now(),),
+            )
+            db.execute(
+                """INSERT INTO sync_runs
+                   (provider, operation, status, records_read, started_at, finished_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                ("salesforce", "connection_test", "success", len(records), started_at, utc_now()),
+            )
+
+        write_audit(
+            username,
+            "salesforce_connection_test",
+            "integration",
+            "salesforce",
+            f"success; records_read={len(records)}",
+        )
+
+        safe_records = [
+            {
+                "id": item.get("Id"),
+                "name": item.get("Name"),
+                "company": item.get("Company"),
+                "email": item.get("Email"),
+                "status": item.get("Status"),
+            }
+            for item in records
+        ]
+        return {
+            "status": "connected",
+            "message": "Conexão OAuth e consulta SOQL realizadas com sucesso.",
+            "total_size": total_size,
+            "records": safe_records,
+        }
+
+    except SalesforceError as exc:
+        error_message = str(exc)[:500]
+        with get_db() as db:
+            db.execute(
+                """UPDATE integrations
+                   SET status = 'error', last_checked_at = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE provider = 'salesforce'""",
+                (utc_now(),),
+            )
+            db.execute(
+                """INSERT INTO sync_runs
+                   (provider, operation, status, records_read, error_message, started_at, finished_at)
+                   VALUES (?, ?, ?, 0, ?, ?, ?)""",
+                ("salesforce", "connection_test", "error", error_message, started_at, utc_now()),
+            )
+        write_audit(
+            username,
+            "salesforce_connection_test_failed",
+            "integration",
+            "salesforce",
+            error_message,
+        )
+        return JSONResponse(
+            {"status": "error", "message": error_message},
+            status_code=400,
+        )
