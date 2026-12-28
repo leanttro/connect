@@ -701,6 +701,97 @@ def api_dh_records(request: Request, source: str|None=None, quality: str|None=No
     with get_db() as db: return {"records":list_records(db,source=source,quality=quality,search=search,limit=limit)}
 
 
+@app.put("/api/admin/data-hub/records/{record_id}")
+async def api_dh_update_record(request: Request, record_id: str):
+    username=current_user(request)
+    if not username:return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    payload=await request.json()
+    allowed=("name","title","email","phone","company","status")
+    values={key:(str(payload.get(key) or "").strip() or None) for key in allowed}
+    if any(value is not None and len(value)>500 for value in values.values()):
+        return JSONResponse({"detail":"Um dos campos excede 500 caracteres."},status_code=400)
+    with get_db() as db:
+        record=get_record(db,record_id)
+        if not record:return JSONResponse({"detail":"Lead não encontrado."},status_code=404)
+        source=record["source"]; external_id=record["external_id"]
+        mappings={r["canonical_field"]:r["source_field"] for r in db.execute(
+            "SELECT canonical_field,source_field FROM data_hub_mappings WHERE provider=? AND enabled=1",(source,)).fetchall()}
+    raw=record.get("raw_data") or {}
+    parts=(values["name"] or "").split()
+    if "name" in payload and not values["name"]:
+        return JSONResponse({"detail":"O nome do Lead é obrigatório."},status_code=400)
+    if source=="salesforce":
+        fields={}
+        if "name" in payload:
+            fields["FirstName"]=" ".join(parts[:-1]) or None
+            fields["LastName"]=parts[-1]
+        if "title" in payload: fields["Title"]=values["title"]
+        if "company" in payload: fields["Company"]=values["company"]
+        if "email" in payload: fields["Email"]=values["email"]
+        if "phone" in payload: fields["Phone"]=values["phone"]
+        if values["status"]: fields["Status"]=values["status"]
+    else:
+        fields={}
+        if "name" in payload:
+            fields["NAME"]=" ".join(parts[:-1]) if len(parts)>1 else parts[0]
+            fields["LAST_NAME"]=parts[-1] if len(parts)>1 else ""
+        if "title" in payload: fields["POST"]=values["title"]
+        if "company" in payload: fields["COMPANY_TITLE"]=values["company"]
+        if "email" in payload: fields["EMAIL"]=[{"VALUE":values["email"],"VALUE_TYPE":"WORK"}] if values["email"] else []
+        if "phone" in payload: fields["PHONE"]=[{"VALUE":values["phone"],"VALUE_TYPE":"WORK"}] if values["phone"] else []
+        if values["status"]: fields["STATUS_ID"]=values["status"]
+    try:
+        if source=="salesforce":
+            client=SalesforceClient(); client.update_lead(external_id,fields); remote=client.get_lead(external_id)
+        elif source=="bitrix24":
+            client=Bitrix24Client(); client.update_lead(external_id,fields); remote=client.get_lead(external_id)
+        else:return JSONResponse({"detail":"Origem do Lead não suportada."},status_code=400)
+        normalized=normalize_lead(source,remote,mapping_override=mappings)
+        with get_db() as db: save_normalized_record(db,normalized)
+    except (SalesforceError,Bitrix24Error,DataHubValidationError) as exc:
+        return JSONResponse({"detail":str(exc)},status_code=502)
+    write_audit(username,"crm_lead_updated",source,external_id,json.dumps(values,ensure_ascii=False))
+    return {"status":"updated_in_crm","source":source,"external_id":external_id}
+
+
+@app.delete("/api/admin/data-hub/records/{record_id}")
+def api_dh_delete_record(request: Request, record_id: str):
+    username=current_user(request)
+    if not username:return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:
+        row=db.execute("SELECT name,title,source,external_id FROM data_hub_records WHERE id=?",(record_id,)).fetchone()
+        if not row:return JSONResponse({"detail":"Lead não encontrado."},status_code=404)
+    try:
+        if row["source"]=="salesforce": SalesforceClient().delete_lead(row["external_id"])
+        elif row["source"]=="bitrix24": Bitrix24Client().delete_lead(row["external_id"])
+        else:return JSONResponse({"detail":"Origem do Lead não suportada."},status_code=400)
+    except (SalesforceError,Bitrix24Error) as exc:
+        return JSONResponse({"detail":f"O CRM não confirmou a exclusão. O registro foi mantido no Data Hub. {exc}"},status_code=502)
+    with get_db() as db:
+        db.execute("DELETE FROM data_hub_records WHERE id=?",(record_id,))
+        db.execute("DELETE FROM data_hub_match_decisions WHERE record_a=? OR record_b=?",(record_id,record_id))
+    write_audit(username,"crm_lead_deleted",row["source"],row["external_id"],row["name"] or row["title"] or "")
+    return {"status":"deleted_in_crm_and_data_hub","source":row["source"],"external_id":row["external_id"]}
+
+
+@app.post("/api/admin/data-hub/records/{record_id}/move")
+async def api_dh_move_record(request: Request, record_id: str):
+    username=current_user(request)
+    if not username:return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    payload=await request.json(); direction=payload.get("direction")
+    if direction not in ("up","down"):return JSONResponse({"detail":"Direção inválida."},status_code=400)
+    with get_db() as db:
+        rows=db.execute("SELECT id,display_order FROM data_hub_records ORDER BY display_order,updated_at DESC,id").fetchall()
+        ids=[r["id"] for r in rows]
+        if record_id not in ids:return JSONResponse({"detail":"Lead não encontrado."},status_code=404)
+        index=ids.index(record_id); target=index-1 if direction=="up" else index+1
+        if 0<=target<len(ids):
+            ids[index],ids[target]=ids[target],ids[index]
+            for position,rid in enumerate(ids):db.execute("UPDATE data_hub_records SET display_order=? WHERE id=?",(position,rid))
+    write_audit(username,"data_hub_lead_reordered","data_hub",record_id,f"direction={direction}")
+    return {"status":"moved" if 0<=target<len(ids) else "unchanged"}
+
+
 @app.get("/api/admin/data-hub/records/{record_id}")
 def api_dh_record(request: Request, record_id: str):
     if not current_user(request): return JSONResponse({"detail":"Não autenticado."},status_code=401)
