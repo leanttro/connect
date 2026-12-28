@@ -20,6 +20,7 @@
     .tag{font-size:11px;background:#fff4df;color:#8a5b13;padding:5px 8px;border-radius:20px;height:max-content;white-space:nowrap}.tag.ok{background:#eaf6ef;color:#247347}
     .empty{color:var(--muted);padding:12px 0;font-size:13px;line-height:1.6}.path{font:12px ui-monospace,monospace;overflow-wrap:anywhere;background:#f5f7fb;padding:9px;border-radius:7px}
     .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:11px 9px;border-top:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-size:10px;letter-spacing:.06em}
+    .primary{border:0;border-radius:8px;background:var(--blue);color:#fff;padding:11px 15px;font-weight:700;cursor:pointer}.primary:disabled{opacity:.6;cursor:wait}.data-summary{display:flex;gap:9px;flex-wrap:wrap;margin:14px 0}.data-summary span{background:#f5f7fb;border:1px solid var(--line);border-radius:8px;padding:9px 11px;color:var(--muted);font-size:12px}.data-summary strong{color:var(--ink);margin-left:4px}.notice{color:var(--muted);font-size:13px;line-height:1.5;white-space:pre-line}.notice.error{color:#a33b35}.notice.success{color:#247347}
     @media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}.head{display:block}.pill{display:inline-block;margin-top:12px}.right{gap:8px}.user{display:none}}
   </style>
 </head>
@@ -82,6 +83,41 @@
       <h2 style="margin-top:22px">Arquivo do banco</h2>
       <div class="path">{{ database_path }}</div>
       <p class="empty">O banco e os dados persistentes devem permanecer no volume montado em /app/data.</p>
+    </div>
+  </section>
+
+  <section class="panel" style="margin-top:14px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">
+      <div>
+        <h2 style="margin-bottom:5px">Data Hub · Leads normalizados</h2>
+        <div class="sub">Importação manual dos dois CRMs para uma estrutura interna padronizada. Nenhum registro será alterado nos CRMs.</div>
+      </div>
+      <button id="data-hub-import" class="primary" type="button">Importar Leads dos CRMs</button>
+    </div>
+    <div class="data-summary">
+      <span>Registros armazenados<strong id="data-hub-count">{{ counts.data_hub_records }}</strong></span>
+      <span>Limite por integração<strong>100 Leads</strong></span>
+      <span>Modo<strong>Somente leitura nos CRMs</strong></span>
+    </div>
+    <div id="data-hub-message" class="notice" role="status" aria-live="polite">A importação é manual. Os registros são identificados pela origem e pelo ID externo; importar novamente não cria cópias.</div>
+    <div class="table-wrap" style="margin-top:12px">
+      <table>
+        <thead><tr><th>ORIGEM</th><th>NOME / TÍTULO</th><th>E-MAIL</th><th>TELEFONE</th><th>EMPRESA</th><th>STATUS</th></tr></thead>
+        <tbody id="data-hub-records">
+          {% for item in data_hub_records %}
+          <tr>
+            <td>{{ "Salesforce" if item.source == "salesforce" else "Bitrix24" }}</td>
+            <td>{{ item.name or item.title or "—" }}</td>
+            <td>{{ item.email or "—" }}</td>
+            <td>{{ item.phone or "—" }}</td>
+            <td>{{ item.company or "—" }}</td>
+            <td>{{ item.status or "—" }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="6" class="empty">Nenhum Lead importado. Use o botão acima para iniciar.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
     </div>
   </section>
 
@@ -176,6 +212,75 @@
     endpoint: "/api/admin/bitrix24/test",
     columns: r => [r.id, r.title, r.name, r.company]
   });
+
+  const importButton = document.getElementById("data-hub-import");
+  const importMessage = document.getElementById("data-hub-message");
+  const dataHubBody = document.getElementById("data-hub-records");
+  const dataHubCount = document.getElementById("data-hub-count");
+
+  if (importButton) {
+    importButton.addEventListener("click", async () => {
+      importButton.disabled = true;
+      importButton.textContent = "Importando...";
+      importMessage.className = "notice";
+      importMessage.textContent = "Consultando Salesforce e Bitrix24, normalizando e salvando os Leads...";
+
+      try {
+        const response = await fetch("/api/admin/data-hub/import", {
+          method: "POST",
+          headers: { "Accept": "application/json" }
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || data.message || "Falha na importação.");
+
+        const totals = data.totals;
+        const lines = [
+          data.message,
+          `Lidos: ${totals.records_read} · Novos: ${totals.created} · Atualizados: ${totals.updated} · Sem alteração/ignorados: ${totals.skipped}`,
+          `Salesforce: ${data.sources.salesforce.records_read} lidos${data.sources.salesforce.error ? ` · Erro: ${data.sources.salesforce.error}` : ""}`,
+          `Bitrix24: ${data.sources.bitrix24.records_read} lidos${data.sources.bitrix24.error ? ` · Erro: ${data.sources.bitrix24.error}` : ""}`
+        ];
+        if (data.errors && data.errors.length) lines.push(`Avisos: ${data.errors.join(" | ")}`);
+        importMessage.textContent = lines.join("\n");
+        importMessage.className = `notice ${data.status === "error" ? "error" : data.status === "success" ? "success" : ""}`;
+
+        dataHubBody.replaceChildren();
+        for (const record of data.records) {
+          const tr = document.createElement("tr");
+          const values = [
+            record.source === "salesforce" ? "Salesforce" : "Bitrix24",
+            record.name || record.title || "—",
+            record.email || "—",
+            record.phone || "—",
+            record.company || "—",
+            record.status || "—"
+          ];
+          for (const value of values) {
+            const td = document.createElement("td");
+            td.textContent = value;
+            tr.appendChild(td);
+          }
+          dataHubBody.appendChild(tr);
+        }
+        if (!data.records.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 6;
+          td.className = "empty";
+          td.textContent = "Nenhum Lead importado até o momento.";
+          tr.appendChild(td);
+          dataHubBody.appendChild(tr);
+        }
+        dataHubCount.textContent = String(data.total_records);
+      } catch (error) {
+        importMessage.textContent = `Erro na importação: ${error.message}`;
+        importMessage.className = "notice error";
+      } finally {
+        importButton.disabled = false;
+        importButton.textContent = "Importar Leads dos CRMs";
+      }
+    });
+  }
 })();
 </script>
 </body>
