@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Administração · Leanttro Connect</title>
+  <style>
+    :root{--ink:#172033;--muted:#697386;--blue:#3157c8;--line:#e5e9f1;--bg:#f6f8fc;--white:#fff}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px Inter,system-ui,-apple-system,Segoe UI,sans-serif}
+    header{height:68px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 4vw}
+    .brand{font-weight:800;letter-spacing:.07em}.brand span{color:var(--blue)}a{color:var(--blue);text-decoration:none}
+    main{max-width:1180px;margin:36px auto;padding:0 22px}.head{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:24px}
+    h1{font-size:30px;letter-spacing:-.03em;margin:0 0 6px}.sub{color:var(--muted)}
+    .pill{font-size:11px;background:#eaf6ef;color:#247347;padding:7px 10px;border-radius:30px;font-weight:700}
+    .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;margin-bottom:22px}
+    .panel,.stat{background:white;border:1px solid var(--line);border-radius:13px;padding:18px}
+    .stat small{color:var(--muted);font-weight:700;letter-spacing:.05em}.stat strong{display:block;font-size:27px;margin-top:7px}
+    .cols{display:grid;grid-template-columns:1.2fr .8fr;gap:14px}.panel h2{font-size:16px;margin:0 0 16px}
+    .row{padding:13px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:15px}
+    .row:first-of-type{border-top:0}.tag{font-size:11px;background:#fff4df;color:#8a5b13;padding:5px 8px;border-radius:20px;height:max-content}
+    .empty{color:var(--muted);padding:12px 0;font-size:13px}.path{font:12px ui-monospace,monospace;overflow-wrap:anywhere;background:#f5f7fb;padding:9px;border-radius:7px}
+    @media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}.head{display:block}.pill{display:inline-block;margin-top:12px}}
+  </style>
+</head>
+<body>
+<header><div class="brand">LEANTTRO <span>CONNECT</span> / ADMIN</div><a href="/">Ver página inicial ↗</a></header>
+<main>
+  <div class="head">
+    <div><h1>Painel administrativo</h1><div class="sub">Visão técnica do ambiente e dos módulos.</div></div>
+    <span class="pill">Aplicação operacional</span>
+  </div>
+
+  <section class="stats">
+    <div class="stat"><small>INTEGRAÇÕES</small><strong>{{ counts.integrations }}</strong></div>
+    <div class="stat"><small>EXECUÇÕES</small><strong>{{ counts.sync_runs }}</strong></div>
+    <div class="stat"><small>DOCUMENTOS RAG</small><strong>{{ counts.documents }}</strong></div>
+    <div class="stat"><small>MODELOS ML</small><strong>{{ counts.ml_models }}</strong></div>
+  </section>
+
+  <section class="cols">
+    <div class="panel">
+      <h2>Integrações cadastradas</h2>
+      {% for item in integrations %}
+      <div class="row">
+        <div><strong>{{ item.display_name }}</strong><div class="sub">Última verificação: {{ item.last_checked_at or "Ainda não verificada" }}</div></div>
+        <span class="tag">{{ "Conectado" if item.status == "connected" else "Pendente de configuração" }}</span>
+      </div>
+      {% endfor %}
+      <p class="empty">As credenciais ainda não foram configuradas. Nenhuma chamada externa é realizada nesta versão inicial.</p>
+    </div>
+    <div class="panel">
+      <h2>Estado do ambiente</h2>
+      <div class="row"><span>API</span><strong>Online</strong></div>
+      <div class="row"><span>Banco de dados</span><strong>SQLite</strong></div>
+      <div class="row"><span>RAG</span><span class="tag">Estrutura inicial</span></div>
+      <div class="row"><span>Machine Learning</span><span class="tag">Estrutura inicial</span></div>
+      <h2 style="margin-top:22px">Arquivo do banco</h2>
+      <div class="path">{{ database_path }}</div>
+      <p class="empty">No Dokploy, configure DATABASE_PATH=/app/data/leanttro_connect.db e monte um volume persistente em /app/data.</p>
+    </div>
+  </section>
+
+  <section class="panel" style="margin-top:14px">
+    <h2>Atividade recente de sincronização</h2>
+    {% if recent_runs %}
+      {% for run in recent_runs %}
+      <div class="row"><span>{{ run.provider }} · {{ run.operation }}</span><span>{{ run.status }} · {{ run.records_read }} registros</span></div>
+      {% endfor %}
+    {% else %}
+      <div class="empty">Nenhuma sincronização executada. As próximas fases do projeto implementarão os conectores e o histórico de execução.</div>
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>
