@@ -121,7 +121,7 @@ def normalize_boolean(value):
     return None
 
 
-def normalize_lead(provider, record):
+def normalize_lead(provider, record, mapping_override=None):
     provider = clean_text(provider)
     if provider not in {"salesforce", "bitrix24"}:
         raise DataHubValidationError("Origem de Lead não reconhecida.")
@@ -129,6 +129,8 @@ def normalize_lead(provider, record):
         raise DataHubValidationError("A API retornou um Lead em formato inválido.")
 
     fields = mapping_for(provider)
+    if mapping_override:
+        fields.update({k: v for k, v in mapping_override.items() if k in fields})
     external_id = clean_text(_mapped_value(record, fields, "external_id"))
     if not external_id:
         raise DataHubValidationError("Lead sem identificador externo; registro ignorado.")
