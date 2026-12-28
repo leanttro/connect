@@ -10,6 +10,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
+COPY integrations ./integrations
 COPY templates ./templates
 
 RUN mkdir -p /app/data && useradd --create-home appuser \
