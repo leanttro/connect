@@ -104,7 +104,7 @@
     <div id="data-hub-message" class="notice" role="status" aria-live="polite">A importação é manual. Os registros são identificados pela origem e pelo ID externo; importar novamente não cria cópias.</div>
     <div class="table-wrap" style="margin-top:12px">
       <table>
-        <thead><tr><th>ORIGEM</th><th>NOME / TÍTULO</th><th>E-MAIL</th><th>TELEFONE</th><th>EMPRESA</th><th>STATUS</th><th>QUALIDADE</th></tr></thead>
+        <thead><tr><th>ORIGEM</th><th>NOME / TÍTULO</th><th>E-MAIL</th><th>TELEFONE</th><th>EMPRESA</th><th>STATUS</th><th>QUALIDADE</th><th>AÇÕES</th></tr></thead>
         <tbody id="data-hub-records">
           {% for item in data_hub_records %}
           <tr>
@@ -115,9 +115,10 @@
             <td>{{ item.company or "—" }}</td>
             <td>{{ item.status or "—" }}</td>
             <td>{% if item.quality_flags %}{{ item.quality_flags|length }} alerta(s){% else %}Sem alertas{% endif %}</td>
+            <td><div class="actions"><button class="action-btn" type="button" data-action="up" data-id="{{ item.id }}" title="Subir">↑</button><button class="action-btn" type="button" data-action="down" data-id="{{ item.id }}" title="Descer">↓</button><button class="action-btn" type="button" data-action="edit" data-id="{{ item.id }}">Editar</button><button class="action-btn danger" type="button" data-action="delete" data-id="{{ item.id }}">Excluir</button></div></td>
           </tr>
           {% else %}
-          <tr><td colspan="7" class="empty">Nenhum Lead importado. Use o botão acima para iniciar.</td></tr>
+          <tr><td colspan="8" class="empty">Nenhum Lead importado. Use o botão acima para iniciar.</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -153,6 +154,21 @@
     {% endif %}
   </section>
 </main>
+<div class="modal-backdrop" id="lead-edit-backdrop" role="dialog" aria-modal="true" aria-labelledby="lead-edit-title">
+  <form class="edit-modal" id="lead-edit-form">
+    <h2 id="lead-edit-title">Editar Lead no CRM</h2>
+    <p class="sub">As alterações serão enviadas diretamente ao CRM de origem e depois refletidas no Data Hub. Para status, informe o valor aceito pelo CRM.</p>
+    <div class="edit-grid">
+      <label>Nome<input name="name" maxlength="500"></label>
+      <label>Título<input name="title" maxlength="500"></label>
+      <label>E-mail<input name="email" type="email" maxlength="500"></label>
+      <label>Telefone<input name="phone" maxlength="500"></label>
+      <label>Empresa<input name="company" maxlength="500"></label>
+      <label>Status<input name="status" maxlength="500"></label>
+    </div>
+    <div class="edit-actions"><button type="button" class="secondary" id="lead-edit-cancel">Cancelar</button><button class="primary" type="submit">Salvar alterações</button></div>
+  </form>
+</div>
 <script>
 (() => {
   async function testConnector(config) {
@@ -220,6 +236,64 @@
   const importMessage = document.getElementById("data-hub-message");
   const dataHubBody = document.getElementById("data-hub-records");
   const dataHubCount = document.getElementById("data-hub-count");
+  const editBackdrop = document.getElementById("lead-edit-backdrop");
+  const editForm = document.getElementById("lead-edit-form");
+  let editingLeadId = null;
+
+  function renderDataHubRows(records) {
+    dataHubBody.replaceChildren();
+    records.forEach((record, index) => {
+      const tr = document.createElement("tr");
+      const values = [record.source === "salesforce" ? "Salesforce" : "Bitrix24", record.name || record.title || "—", record.email || "—", record.phone || record.mobile_phone || "—", record.company || "—", record.status || "—", Array.isArray(record.quality_flags) && record.quality_flags.length ? `${record.quality_flags.length} alerta(s)` : "Sem alertas"];
+      values.forEach(value => { const td=document.createElement("td"); td.textContent=value; tr.appendChild(td); });
+      const actions=document.createElement("td"); const group=document.createElement("div"); group.className="actions";
+      [["up","↑","Subir"],["down","↓","Descer"],["edit","Editar","Editar"],["delete","Excluir","Excluir"]].forEach(([action,label,title])=>{
+        const button=document.createElement("button"); button.type="button"; button.className=`action-btn${action==="delete"?" danger":""}`; button.dataset.action=action; button.dataset.id=record.id; button.title=title; button.textContent=label;
+        if ((action==="up" && index===0) || (action==="down" && index===records.length-1)) button.disabled=true;
+        group.appendChild(button);
+      });
+      actions.appendChild(group); tr.appendChild(actions); dataHubBody.appendChild(tr);
+    });
+    if (!records.length) { const tr=document.createElement("tr"); const td=document.createElement("td"); td.colSpan=8; td.className="empty"; td.textContent="Nenhum Lead importado. Use o botão acima para iniciar."; tr.appendChild(td); dataHubBody.appendChild(tr); }
+    dataHubCount.textContent=String(records.length);
+  }
+
+  async function refreshDataHub() {
+    const response=await fetch("/api/admin/data-hub/records?limit=200",{headers:{"Accept":"application/json"}});
+    const data=await response.json(); if(!response.ok) throw new Error(data.detail||"Falha ao atualizar a lista.");
+    renderDataHubRows(data.records||[]);
+  }
+
+  dataHubBody.addEventListener("click", async event => {
+    const button=event.target.closest("button[data-action]"); if(!button) return;
+    const id=button.dataset.id, action=button.dataset.action;
+    try {
+      if(action==="edit") {
+        const response=await fetch(`/api/admin/data-hub/records/${encodeURIComponent(id)}`); const data=await response.json(); if(!response.ok) throw new Error(data.detail||"Lead não encontrado.");
+        editingLeadId=id; const record=data.record;
+        ["name","title","email","phone","company","status"].forEach(key=>editForm.elements[key].value=(key==="status" ? (record.source_status||record.status) : record[key])||"");
+        editBackdrop.classList.add("open"); return;
+      }
+      if(action==="delete") {
+        if(!confirm("ATENÇÃO: este Lead será EXCLUÍDO permanentemente do CRM de origem e também removido do Data Hub. Deseja continuar?")) return;
+        const response=await fetch(`/api/admin/data-hub/records/${encodeURIComponent(id)}`,{method:"DELETE"}); const data=await response.json(); if(!response.ok) throw new Error(data.detail||"Falha ao excluir.");
+      } else {
+        const response=await fetch(`/api/admin/data-hub/records/${encodeURIComponent(id)}/move`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({direction:action})}); const data=await response.json(); if(!response.ok) throw new Error(data.detail||"Falha ao mover.");
+      }
+      await refreshDataHub();
+    } catch(error) { alert(error.message); }
+  });
+  document.getElementById("lead-edit-cancel").addEventListener("click",()=>editBackdrop.classList.remove("open"));
+  editBackdrop.addEventListener("click",event=>{if(event.target===editBackdrop)editBackdrop.classList.remove("open");});
+  editForm.addEventListener("submit",async event=>{
+    event.preventDefault(); if(!editingLeadId)return;
+    const submit=editForm.querySelector('button[type="submit"]'); submit.disabled=true;
+    const payload=Object.fromEntries(["name","title","email","phone","company","status"].map(key=>[key,editForm.elements[key].value]));
+    try {
+      const response=await fetch(`/api/admin/data-hub/records/${encodeURIComponent(editingLeadId)}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}); const data=await response.json(); if(!response.ok)throw new Error(data.detail||"Falha ao salvar.");
+      editBackdrop.classList.remove("open"); await refreshDataHub();
+    } catch(error){alert(error.message);} finally{submit.disabled=false;}
+  });
 
   if (importButton) {
     importButton.addEventListener("click", async () => {
@@ -248,37 +322,7 @@
         importMessage.textContent = lines.join("\n");
         importMessage.className = `notice ${data.status === "error" ? "error" : data.status === "success" ? "success" : ""}`;
 
-        dataHubBody.replaceChildren();
-        for (const record of data.records) {
-          const tr = document.createElement("tr");
-          const values = [
-            record.source === "salesforce" ? "Salesforce" : "Bitrix24",
-            record.name || record.title || "—",
-            record.email || "—",
-            record.phone || record.mobile_phone || "—",
-            record.company || "—",
-            record.status || "—",
-            Array.isArray(record.quality_flags) && record.quality_flags.length
-              ? `${record.quality_flags.length} alerta(s)`
-              : "Sem alertas"
-          ];
-          for (const value of values) {
-            const td = document.createElement("td");
-            td.textContent = value;
-            tr.appendChild(td);
-          }
-          dataHubBody.appendChild(tr);
-        }
-        if (!data.records.length) {
-          const tr = document.createElement("tr");
-          const td = document.createElement("td");
-          td.colSpan = 7;
-          td.className = "empty";
-          td.textContent = "Nenhum Lead importado até o momento.";
-          tr.appendChild(td);
-          dataHubBody.appendChild(tr);
-        }
-        dataHubCount.textContent = String(data.total_records);
+        await refreshDataHub();
       } catch (error) {
         importMessage.textContent = `Erro na importação: ${error.message}`;
         importMessage.className = "notice error";
