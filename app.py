@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
 from integrations.salesforce import SalesforceClient, SalesforceError
+from integrations.bitrix24 import Bitrix24Client, Bitrix24Error
 
 
 # =========================================================
@@ -427,6 +428,82 @@ def test_salesforce_connection(request: Request):
             "salesforce_connection_test_failed",
             "integration",
             "salesforce",
+            error_message,
+        )
+        return JSONResponse(
+            {"status": "error", "message": error_message},
+            status_code=400,
+        )
+
+
+# =========================================================
+# API BITRIX24 (ROTAS ADMINISTRATIVAS)
+# =========================================================
+
+@app.post("/api/admin/bitrix24/test")
+def test_bitrix24_connection(request: Request):
+    username = current_user(request)
+    if not username:
+        return JSONResponse({"detail": "Não autenticado."}, status_code=401)
+
+    started_at = utc_now()
+    try:
+        client = Bitrix24Client()
+        result = client.list_leads(limit=5)
+        records = result.get("result", [])
+        total_size = result.get("total", len(records))
+
+        with get_db() as db:
+            db.execute(
+                """UPDATE integrations
+                   SET status = 'connected', last_checked_at = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE provider = 'bitrix24'""",
+                (utc_now(),),
+            )
+            db.execute(
+                """INSERT INTO sync_runs
+                   (provider, operation, status, records_read, started_at, finished_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                ("bitrix24", "connection_test", "success", len(records), started_at, utc_now()),
+            )
+
+        write_audit(
+            username, "bitrix24_connection_test", "integration", "bitrix24",
+            f"success; records_read={len(records)}",
+        )
+        safe_records = [
+            {
+                "id": item.get("ID"),
+                "title": item.get("TITLE"),
+                "name": " ".join(filter(None, [item.get("NAME"), item.get("LAST_NAME")])),
+                "company": item.get("COMPANY_TITLE"),
+            }
+            for item in records
+        ]
+        return {
+            "status": "connected",
+            "message": "Conexão Bitrix24 e consulta de Leads realizadas com sucesso.",
+            "total_size": total_size,
+            "records": safe_records,
+        }
+
+    except Bitrix24Error as exc:
+        error_message = str(exc)[:500]
+        with get_db() as db:
+            db.execute(
+                """UPDATE integrations
+                   SET status = 'error', last_checked_at = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE provider = 'bitrix24'""",
+                (utc_now(),),
+            )
+            db.execute(
+                """INSERT INTO sync_runs
+                   (provider, operation, status, records_read, error_message, started_at, finished_at)
+                   VALUES (?, ?, ?, 0, ?, ?, ?)""",
+                ("bitrix24", "connection_test", "error", error_message, started_at, utc_now()),
+            )
+        write_audit(
+            username, "bitrix24_connection_test_failed", "integration", "bitrix24",
             error_message,
         )
         return JSONResponse(
