@@ -90,7 +90,7 @@
     <div style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">
       <div>
         <h2 style="margin-bottom:5px">Data Hub · Leads normalizados</h2>
-        <div class="sub">Importação manual dos dois CRMs para uma estrutura interna padronizada. Nenhum registro será alterado nos CRMs.</div>
+        <div class="sub">Importação manual dos dois CRMs para um modelo canônico. Campos originais são preservados; dados ausentes ou inválidos recebem alertas de qualidade.</div>
       </div>
       <button id="data-hub-import" class="primary" type="button">Importar Leads dos CRMs</button>
     </div>
@@ -102,19 +102,20 @@
     <div id="data-hub-message" class="notice" role="status" aria-live="polite">A importação é manual. Os registros são identificados pela origem e pelo ID externo; importar novamente não cria cópias.</div>
     <div class="table-wrap" style="margin-top:12px">
       <table>
-        <thead><tr><th>ORIGEM</th><th>NOME / TÍTULO</th><th>E-MAIL</th><th>TELEFONE</th><th>EMPRESA</th><th>STATUS</th></tr></thead>
+        <thead><tr><th>ORIGEM</th><th>NOME / TÍTULO</th><th>E-MAIL</th><th>TELEFONE</th><th>EMPRESA</th><th>STATUS</th><th>QUALIDADE</th></tr></thead>
         <tbody id="data-hub-records">
           {% for item in data_hub_records %}
           <tr>
             <td>{{ "Salesforce" if item.source == "salesforce" else "Bitrix24" }}</td>
             <td>{{ item.name or item.title or "—" }}</td>
             <td>{{ item.email or "—" }}</td>
-            <td>{{ item.phone or "—" }}</td>
+            <td>{{ item.phone or item.mobile_phone or "—" }}</td>
             <td>{{ item.company or "—" }}</td>
             <td>{{ item.status or "—" }}</td>
+            <td>{% if item.quality_flags %}{{ item.quality_flags|length }} alerta(s){% else %}Sem alertas{% endif %}</td>
           </tr>
           {% else %}
-          <tr><td colspan="6" class="empty">Nenhum Lead importado. Use o botão acima para iniciar.</td></tr>
+          <tr><td colspan="7" class="empty">Nenhum Lead importado. Use o botão acima para iniciar.</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -238,7 +239,8 @@
           data.message,
           `Lidos: ${totals.records_read} · Novos: ${totals.created} · Atualizados: ${totals.updated} · Sem alteração/ignorados: ${totals.skipped}`,
           `Salesforce: ${data.sources.salesforce.records_read} lidos${data.sources.salesforce.error ? ` · Erro: ${data.sources.salesforce.error}` : ""}`,
-          `Bitrix24: ${data.sources.bitrix24.records_read} lidos${data.sources.bitrix24.error ? ` · Erro: ${data.sources.bitrix24.error}` : ""}`
+          `Bitrix24: ${data.sources.bitrix24.records_read} lidos${data.sources.bitrix24.error ? ` · Erro: ${data.sources.bitrix24.error}` : ""}`,
+          `Qualidade: ${data.quality.records_with_issues} registro(s) com alertas de ${totals.records_read} lidos.`
         ];
         if (data.errors && data.errors.length) lines.push(`Avisos: ${data.errors.join(" | ")}`);
         importMessage.textContent = lines.join("\n");
@@ -251,9 +253,12 @@
             record.source === "salesforce" ? "Salesforce" : "Bitrix24",
             record.name || record.title || "—",
             record.email || "—",
-            record.phone || "—",
+            record.phone || record.mobile_phone || "—",
             record.company || "—",
-            record.status || "—"
+            record.status || "—",
+            Array.isArray(record.quality_flags) && record.quality_flags.length
+              ? `${record.quality_flags.length} alerta(s)`
+              : "Sem alertas"
           ];
           for (const value of values) {
             const td = document.createElement("td");
@@ -265,7 +270,7 @@
         if (!data.records.length) {
           const tr = document.createElement("tr");
           const td = document.createElement("td");
-          td.colSpan = 6;
+          td.colSpan = 7;
           td.className = "empty";
           td.textContent = "Nenhum Lead importado até o momento.";
           tr.appendChild(td);
