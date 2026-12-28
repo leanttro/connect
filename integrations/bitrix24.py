@@ -8,6 +8,12 @@ class Bitrix24Error(Exception):
 
 
 class Bitrix24Client:
+    PAGE_SIZE = 50
+    LEAD_FIELDS = [
+        "ID", "TITLE", "NAME", "LAST_NAME", "COMPANY_TITLE",
+        "EMAIL", "PHONE", "STATUS_ID", "SOURCE_ID", "DATE_CREATE", "DATE_MODIFY",
+    ]
+
     def __init__(self):
         self.webhook_url = os.getenv("BITRIX24_WEBHOOK_URL", "").strip().rstrip("/")
         if not self.webhook_url:
@@ -32,6 +38,8 @@ class Bitrix24Client:
         except ValueError as exc:
             raise Bitrix24Error("O Bitrix24 retornou uma resposta inválida.") from exc
 
+        if not isinstance(data, dict):
+            raise Bitrix24Error("O Bitrix24 retornou uma estrutura inesperada.")
         if "error" in data:
             description = data.get("error_description") or data.get("error")
             raise Bitrix24Error(f"Bitrix24: {description}")
@@ -39,14 +47,33 @@ class Bitrix24Client:
         return data
 
     def list_leads(self, limit: int = 5):
-        limit = max(1, min(int(limit), 50))
-        data = self.call(
-            "crm.lead.list",
-            {
-                "order": {"ID": "DESC"},
-                "select": ["ID", "TITLE", "NAME", "LAST_NAME", "COMPANY_TITLE"],
-                "start": 0,
-            },
-        )
-        data["result"] = data.get("result", [])[:limit]
-        return data
+        """Lista até `limit` Leads, percorrendo as páginas retornadas pela API."""
+        limit = max(1, min(int(limit), 500))
+        records = []
+        start = 0
+        total = None
+
+        while len(records) < limit:
+            data = self.call(
+                "crm.lead.list",
+                {
+                    "order": {"ID": "DESC"},
+                    "select": self.LEAD_FIELDS,
+                    "start": start,
+                },
+            )
+            page_records = data.get("result", [])
+            if not isinstance(page_records, list):
+                raise Bitrix24Error("O Bitrix24 retornou a lista de Leads em formato inválido.")
+
+            if total is None:
+                total = data.get("total", len(page_records))
+            remaining = limit - len(records)
+            records.extend(page_records[:remaining])
+
+            next_start = data.get("next")
+            if next_start is None or not page_records:
+                break
+            start = int(next_start)
+
+        return {"result": records, "total": total if total is not None else len(records)}
