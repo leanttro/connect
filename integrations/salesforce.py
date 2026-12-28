@@ -106,9 +106,9 @@ class SalesforceClient:
             raise SalesforceError("A Salesforce retornou JSON inválido na consulta.") from exc
 
     def get_recent_leads(self, limit: int = 5):
-        limit = max(1, min(int(limit), 50))
+        limit = max(1, min(int(limit), 200))
         soql = (
-            "SELECT Id, Name, Company, Email, Phone, Status, CreatedDate "
+            "SELECT Id, Name, Company, Email, Phone, Status, LeadSource, CreatedDate, LastModifiedDate "
             f"FROM Lead ORDER BY CreatedDate DESC LIMIT {limit}"
         )
         return self.query(soql)
