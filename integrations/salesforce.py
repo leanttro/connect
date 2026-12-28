@@ -153,3 +153,31 @@ class SalesforceClient:
             return response.json()
         except ValueError as exc:
             raise SalesforceError("Salesforce retornou Lead em formato inválido.") from exc
+
+    def update_lead(self, lead_id: str, fields: dict):
+        """Atualiza somente os campos enviados em um Lead existente."""
+        access_token, instance_url = self.authenticate()
+        url = f"{instance_url}/services/data/{self.api_version}/sobjects/Lead/{lead_id}"
+        try:
+            response = httpx.patch(url, json=fields, headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"}, timeout=25.0)
+        except httpx.HTTPError as exc:
+            raise SalesforceError(f"Falha ao atualizar Lead no Salesforce: {exc.__class__.__name__}") from exc
+        if response.status_code not in (200, 204):
+            try:
+                payload=response.json()
+                detail="; ".join(str(x.get("message", "Erro de validação")) for x in payload if isinstance(x,dict)) if isinstance(payload,list) else str(payload.get("message", "Erro da API"))
+            except (ValueError, AttributeError): detail="Resposta de erro não reconhecida"
+            raise SalesforceError(f"Salesforce API HTTP {response.status_code}: {detail[:350]}")
+        return True
+
+    def delete_lead(self, lead_id: str):
+        """Exclui um Lead no Salesforce pela API REST."""
+        access_token, instance_url = self.authenticate()
+        url = f"{instance_url}/services/data/{self.api_version}/sobjects/Lead/{lead_id}"
+        try:
+            response = httpx.delete(url, headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"}, timeout=25.0)
+        except httpx.HTTPError as exc:
+            raise SalesforceError(f"Falha ao excluir Lead no Salesforce: {exc.__class__.__name__}") from exc
+        if response.status_code not in (200, 204):
+            raise SalesforceError(f"Salesforce API HTTP {response.status_code} ao excluir Lead.")
+        return True
