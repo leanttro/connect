@@ -114,3 +114,42 @@ class SalesforceClient:
             f"FROM Lead ORDER BY CreatedDate DESC LIMIT {limit}"
         )
         return self.query(soql)
+
+
+    def create_lead(self, fields: dict):
+        """Cria um Lead no Salesforce e retorna o ID externo confirmado pela API."""
+        access_token, instance_url = self.authenticate()
+        url = f"{instance_url}/services/data/{self.api_version}/sobjects/Lead/"
+        try:
+            response = httpx.post(url, json=fields, headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"}, timeout=25.0)
+        except httpx.HTTPError as exc:
+            raise SalesforceError(f"Falha ao criar Lead no Salesforce: {exc.__class__.__name__}") from exc
+        if response.is_error:
+            try:
+                payload = response.json()
+                detail = "; ".join(str(item.get("message", "Erro de validação")) for item in payload if isinstance(item, dict)) if isinstance(payload, list) else "Erro da API"
+            except ValueError:
+                detail = "Resposta de erro não reconhecida"
+            raise SalesforceError(f"Salesforce API HTTP {response.status_code}: {detail[:350]}")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise SalesforceError("Salesforce retornou confirmação inválida de criação.") from exc
+        if not payload.get("success") or not payload.get("id"):
+            raise SalesforceError("Salesforce não confirmou a criação do Lead.")
+        return payload["id"]
+
+    def get_lead(self, lead_id: str):
+        """Recupera um Lead específico para importação direcionada no Data Hub."""
+        access_token, instance_url = self.authenticate()
+        url = f"{instance_url}/services/data/{self.api_version}/sobjects/Lead/{lead_id}"
+        try:
+            response = httpx.get(url, headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"}, timeout=25.0)
+        except httpx.HTTPError as exc:
+            raise SalesforceError(f"Falha ao consultar Lead Salesforce: {exc.__class__.__name__}") from exc
+        if response.is_error:
+            raise SalesforceError(f"Salesforce API HTTP {response.status_code} ao consultar Lead.")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise SalesforceError("Salesforce retornou Lead em formato inválido.") from exc
