@@ -4,6 +4,9 @@ import hmac
 import hashlib
 import base64
 import secrets
+import json
+import random
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -144,6 +147,29 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_sync_runs_started_at
             ON sync_runs(started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS lead_generator_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                requested_count INTEGER NOT NULL,
+                destinations_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                finished_at TEXT,
+                result_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS lead_generator_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL REFERENCES lead_generator_runs(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                generated_index INTEGER NOT NULL,
+                external_id TEXT,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                error_message TEXT,
+                data_hub_record_id TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_lead_generator_items_run ON lead_generator_items(run_id);
             """
         )
         # Evolução aditiva: cria somente as tabelas do Data Hub, sem recriar
@@ -363,6 +389,154 @@ def admin_status(request: Request):
         return JSONResponse({"detail": "Não autenticado."}, status_code=401)
     integrations, counts, _, _ = dashboard_data()
     return {"integrations": [dict(item) for item in integrations], "counts": counts}
+
+
+# =========================================================
+# GERADOR DE LEADS — CRIAÇÃO REAL NAS CONTAS CONECTADAS
+# =========================================================
+
+TEST_FIRST_NAMES = ["Alex", "Bruna", "Caio", "Diana", "Enzo", "Flavia", "Gael", "Helena", "Iris", "Jonas", "Lia", "Marcos"]
+TEST_LAST_NAMES = ["Almeida", "Barros", "Costa", "Duarte", "Esteves", "Freitas", "Gomes", "Lima", "Moraes", "Nogueira", "Pires", "Ramos"]
+TEST_COMPANIES = ["Empresa Demo Aurora", "Empresa Demo Horizonte", "Empresa Demo Aurora", "Grupo Teste Nuvem", "Oficina Exemplo Beta"]
+TEST_SOURCES = ["Web", "Partner Referral", "Advertisement", "Other"]
+
+
+def build_test_lead(index: int):
+    first = TEST_FIRST_NAMES[index % len(TEST_FIRST_NAMES)]
+    last = TEST_LAST_NAMES[(index * 5) % len(TEST_LAST_NAMES)]
+    company = TEST_COMPANIES[index % len(TEST_COMPANIES)]
+    # Domínio .test é reservado para testes; telefones 555-01xx são fictícios.
+    email = None if index % 4 == 1 else f"leanttro.test.{uuid.uuid4().hex[:8]}@example.test"
+    phone = None if index % 4 == 2 else f"+1-202-555-{100 + (index % 100):04d}"
+    return {
+        "first_name": first, "last_name": last, "company": company,
+        "email": email, "phone": phone,
+        "source": TEST_SOURCES[index % len(TEST_SOURCES)],
+        "salesforce_status": ["New", "Working", "Qualified"][index % 3],
+        "bitrix_status": ["NEW", "IN_PROCESS"][index % 2],
+        "description": f"LEANTTRO_CONNECT_TEST | DADO FICTÍCIO | batch={uuid.uuid4().hex[:10]} | não é oportunidade comercial real.",
+        "test_marker": "LEANTTRO_CONNECT_TEST",
+    }
+
+
+def salesforce_test_fields(lead):
+    fields = {
+        "LastName": lead["last_name"],
+        "Company": lead["company"],
+        "LeadSource": lead["source"],
+        "Status": lead["salesforce_status"],
+        "Description": lead["description"],
+    }
+    if lead["first_name"]: fields["FirstName"] = lead["first_name"]
+    if lead["email"]: fields["Email"] = lead["email"]
+    if lead["phone"]: fields["Phone"] = lead["phone"]
+    return fields
+
+
+def bitrix_test_fields(lead):
+    fields = {
+        "TITLE": f"[TESTE LEANTTRO] {lead['first_name']} {lead['last_name']}",
+        "NAME": lead["first_name"], "LAST_NAME": lead["last_name"],
+        "COMPANY_TITLE": lead["company"], "SOURCE_ID": "OTHER",
+        "STATUS_ID": lead["bitrix_status"], "COMMENTS": lead["description"],
+    }
+    if lead["email"]: fields["EMAIL"] = [{"VALUE": lead["email"], "VALUE_TYPE": "WORK"}]
+    if lead["phone"]: fields["PHONE"] = [{"VALUE": lead["phone"], "VALUE_TYPE": "WORK"}]
+    return fields
+
+
+@app.get("/admin/lead-generator", response_class=HTMLResponse)
+def lead_generator_page(request: Request):
+    username = current_user(request)
+    if not username: return login_redirect()
+    with get_db() as db:
+        history = db.execute("SELECT * FROM lead_generator_runs ORDER BY id DESC LIMIT 30").fetchall()
+    return templates.TemplateResponse(request=request, name="lead_generator.html", context={"request": request, "username": username, "history": [dict(x) for x in history]})
+
+
+@app.get("/api/admin/lead-generator/history")
+def lead_generator_history(request: Request):
+    if not current_user(request): return JSONResponse({"detail": "Não autenticado."}, status_code=401)
+    with get_db() as db:
+        runs = db.execute("SELECT * FROM lead_generator_runs ORDER BY id DESC LIMIT 50").fetchall()
+        result=[]
+        for run in runs:
+            item=dict(run); item["destinations"] = json.loads(item.pop("destinations_json")); item["result"] = json.loads(item.pop("result_json"))
+            item["items"]=[dict(x) for x in db.execute("SELECT provider,generated_index,external_id,status,error_message,data_hub_record_id,created_at FROM lead_generator_items WHERE run_id=? ORDER BY id",(run["id"],)).fetchall()]
+            result.append(item)
+    return {"runs": result}
+
+
+@app.post("/api/admin/lead-generator/generate")
+async def generate_test_leads(request: Request):
+    username=current_user(request)
+    if not username: return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    try: body=await request.json()
+    except Exception: return JSONResponse({"detail":"JSON inválido."},status_code=400)
+    try: count=int(body.get("quantity",0))
+    except (TypeError,ValueError): count=0
+    destinations=body.get("destinations")
+    if not 1 <= count <= 50: return JSONResponse({"detail":"Informe uma quantidade entre 1 e 50."},status_code=422)
+    if not isinstance(destinations,list) or not destinations or any(x not in {"salesforce","bitrix24"} for x in destinations):
+        return JSONResponse({"detail":"Selecione Salesforce, Bitrix24 ou ambos."},status_code=422)
+    destinations=list(dict.fromkeys(destinations))
+    started=utc_now(); outcomes={p:{"created":0,"failed":0,"items":[]} for p in destinations}
+    with get_db() as db:
+        cur=db.execute("INSERT INTO lead_generator_runs(requested_count,destinations_json,status,created_at,result_json) VALUES(?,?,?,?,?)",(count,json.dumps(destinations),"running",started,"{}")); run_id=cur.lastrowid
+    clients={}
+    for provider in destinations:
+        try: clients[provider]=SalesforceClient() if provider=="salesforce" else Bitrix24Client()
+        except Exception as exc:
+            outcomes[provider]["failed"] += count
+            outcomes[provider]["items"].append({"error":str(exc)[:350]})
+    for i in range(count):
+        lead=build_test_lead(i)
+        for provider in destinations:
+            client=clients.get(provider); status="failed"; external_id=None; error=None
+            payload=salesforce_test_fields(lead) if provider=="salesforce" else bitrix_test_fields(lead)
+            if client:
+                try:
+                    external_id=client.create_lead(payload); status="created"; outcomes[provider]["created"]+=1
+                except (SalesforceError,Bitrix24Error) as exc:
+                    error=str(exc)[:500]; outcomes[provider]["failed"]+=1
+                except Exception as exc:
+                    error=f"Falha inesperada: {exc.__class__.__name__}"; outcomes[provider]["failed"]+=1
+            else: error=outcomes[provider]["items"][0].get("error","Conector indisponível")
+            with get_db() as db:
+                db.execute("INSERT INTO lead_generator_items(run_id,provider,generated_index,external_id,status,payload_json,error_message,created_at) VALUES(?,?,?,?,?,?,?,?)",(run_id,provider,i+1,external_id,status,json.dumps(payload,ensure_ascii=False),error,utc_now()))
+            outcomes[provider]["items"].append({"index":i+1,"external_id":external_id,"status":status,"error":error})
+    totals={"created":sum(x["created"] for x in outcomes.values()),"failed":sum(x["failed"] for x in outcomes.values())}
+    status="success" if totals["created"] and not totals["failed"] else ("partial" if totals["created"] else "error")
+    finished=utc_now(); summary={"totals":totals,"destinations":outcomes}
+    with get_db() as db: db.execute("UPDATE lead_generator_runs SET status=?,finished_at=?,result_json=? WHERE id=?",(status,finished,json.dumps(summary,ensure_ascii=False),run_id))
+    write_audit(username,"lead_generator_create","lead_generator",str(run_id),f"status={status}; requested={count}; created={totals['created']}; failed={totals['failed']}; destinations={','.join(destinations)}")
+    return {"run_id":run_id,"status":status,"requested":count,"totals":totals,"destinations":outcomes,"message":"Geração finalizada. Os IDs listados foram retornados pelas APIs dos CRMs."}
+
+
+@app.post("/api/admin/lead-generator/{run_id}/import")
+def import_generated_leads(request: Request, run_id: int):
+    username=current_user(request)
+    if not username: return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:
+        items=db.execute("SELECT * FROM lead_generator_items WHERE run_id=? AND status='created' AND data_hub_record_id IS NULL ORDER BY id",(run_id,)).fetchall()
+    if not items: return {"status":"empty","message":"Não há novos Leads criados pendentes de importação.","imported":0,"results":{"created":0,"updated":0,"skipped":0,"failed":0}}
+    results={"created":0,"updated":0,"skipped":0,"failed":0}; errors=[]
+    for item in items:
+        try:
+            client=SalesforceClient() if item["provider"]=="salesforce" else Bitrix24Client()
+            raw=client.get_lead(item["external_id"])
+            with get_db() as db: configured=get_mappings(db,item["provider"])
+            override={m["canonical_field"]:(m["source_field"] if m["enabled"] else None) for m in configured}
+            normalized=normalize_lead(item["provider"],raw,mapping_override=override)
+            with get_db() as db:
+                outcome=save_normalized_record(db,normalized)
+                record=db.execute("SELECT id FROM data_hub_records WHERE source=? AND entity_type='lead' AND external_id=?",(item["provider"],item["external_id"])).fetchone()
+                db.execute("UPDATE lead_generator_items SET data_hub_record_id=? WHERE id=?",(record["id"] if record else None,item["id"]))
+            results[outcome]+=1
+        except Exception as exc:
+            results["failed"]+=1; errors.append({"provider":item["provider"],"external_id":item["external_id"],"error":str(exc)[:350]})
+    write_audit(username,"lead_generator_import_data_hub","lead_generator",str(run_id),json.dumps(results,ensure_ascii=False))
+    return {"status":"success" if not results["failed"] else ("partial" if results["created"]+results["updated"]+results["skipped"] else "error"),"results":results,"errors":errors}
 
 
 # =========================================================
