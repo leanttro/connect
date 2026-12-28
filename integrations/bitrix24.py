@@ -96,3 +96,17 @@ class Bitrix24Client:
         if not isinstance(record, dict):
             raise Bitrix24Error("Bitrix24 não retornou o Lead solicitado.")
         return record
+
+    def update_lead(self, lead_id: str, fields: dict):
+        """Atualiza um Lead existente usando crm.lead.update."""
+        data=self.call("crm.lead.update", {"id": str(lead_id), "fields": fields, "params": {"REGISTER_SONET_EVENT": "N"}})
+        if data.get("result") is False:
+            raise Bitrix24Error("Bitrix24 não confirmou a atualização do Lead.")
+        return True
+
+    def delete_lead(self, lead_id: str):
+        """Exclui um Lead no Bitrix24 usando crm.lead.delete."""
+        data=self.call("crm.lead.delete", {"id": str(lead_id)})
+        if data.get("result") is False:
+            raise Bitrix24Error("Bitrix24 não confirmou a exclusão do Lead.")
+        return True
