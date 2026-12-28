@@ -79,3 +79,20 @@ class Bitrix24Client:
             start = int(next_start)
 
         return {"result": records, "total": total if total is not None else len(records)}
+
+
+    def create_lead(self, fields: dict):
+        """Cria um Lead por crm.lead.add e retorna o ID confirmado pelo Bitrix24."""
+        data = self.call("crm.lead.add", {"fields": fields, "params": {"REGISTER_SONET_EVENT": "N"}})
+        lead_id = data.get("result")
+        if not lead_id:
+            raise Bitrix24Error("Bitrix24 não confirmou a criação do Lead.")
+        return str(lead_id)
+
+    def get_lead(self, lead_id: str):
+        """Recupera um Lead específico para importação direcionada no Data Hub."""
+        data = self.call("crm.lead.get", {"id": str(lead_id)})
+        record = data.get("result")
+        if not isinstance(record, dict):
+            raise Bitrix24Error("Bitrix24 não retornou o Lead solicitado.")
+        return record
