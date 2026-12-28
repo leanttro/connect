@@ -16,7 +16,11 @@ from fastapi.templating import Jinja2Templates
 from integrations.salesforce import SalesforceClient, SalesforceError
 from integrations.bitrix24 import Bitrix24Client, Bitrix24Error
 from data_hub.normalization import DataHubValidationError, normalize_lead
-from data_hub.repository import init_data_hub_schema, list_recent_records, save_normalized_record
+from data_hub.repository import (
+    init_data_hub_schema, list_recent_records, save_normalized_record,
+    migrate_data_hub_v2, list_records, get_mappings, update_mapping,
+    find_duplicates, compare_sources, save_match_decision, get_record
+)
 
 
 # =========================================================
@@ -145,6 +149,7 @@ def init_db():
         # Evolução aditiva: cria somente as tabelas do Data Hub, sem recriar
         # nem apagar as tabelas e os registros já existentes.
         init_data_hub_schema(db)
+        migrate_data_hub_v2(db)
 
         db.execute(
             "INSERT OR IGNORE INTO integrations (provider, display_name, status) VALUES (?, ?, ?)",
@@ -390,6 +395,7 @@ def import_data_hub_leads(request: Request):
     )
     successful_sources = 0
     validation_errors = []
+    error_count = 0
     quality_records = 0
     quality_issue_counts = {}
 
@@ -408,21 +414,33 @@ def import_data_hub_leads(request: Request):
 
             for raw_record in records:
                 try:
-                    normalized = normalize_lead(provider, raw_record)
+                    with get_db() as db:
+                        configured = get_mappings(db, provider)
+                    override = {m["canonical_field"]: (m["source_field"] if m["enabled"] else None)
+                                for m in configured}
+                    normalized = normalize_lead(provider, raw_record, mapping_override=override)
                     flags = normalized.get("quality_flags", [])
                     if flags:
                         quality_records += 1
                     for flag in flags:
                         quality_issue_counts[flag] = quality_issue_counts.get(flag, 0) + 1
                     with get_db() as db:
-                        outcome = save_normalized_record(db, normalized)
+                        outcome = save_normalized_record(db, normalized, run_id=run_id)
                     source_results[provider][outcome] += 1
                 except DataHubValidationError as exc:
+                    error_count += 1
                     source_results[provider]["skipped"] += 1
+                    with get_db() as db:
+                        db.execute("INSERT INTO data_hub_import_errors (run_id,provider,external_id,message,created_at) VALUES (?,?,?,?,?)",
+                                   (run_id,provider,str(raw_record.get("Id") or raw_record.get("ID") or "")[:120],str(exc)[:500],utc_now()))
                     if len(validation_errors) < 10:
                         validation_errors.append(f"{provider}: {str(exc)}")
         except error_class as exc:
+            error_count += 1
             source_results[provider]["error"] = str(exc)[:300]
+            with get_db() as db:
+                db.execute("INSERT INTO data_hub_import_errors (run_id,provider,external_id,message,created_at) VALUES (?,?,?,?,?)",
+                           (run_id,provider,None,str(exc)[:500],utc_now()))
 
     totals = {
         key: sum(result[key] for result in source_results.values())
@@ -446,11 +464,11 @@ def import_data_hub_leads(request: Request):
         db.execute(
             """UPDATE sync_runs
                SET status=?, records_read=?, records_created=?, records_updated=?,
-                   records_skipped=?, error_message=?, finished_at=?
+                   records_skipped=?, records_errors=?, records_total=?, duration_ms=?, source_summary_json=?, error_message=?, finished_at=?
                WHERE id=?""",
             (
                 run_status, totals["records_read"], totals["created"], totals["updated"],
-                totals["skipped"], error_summary, finished_at, run_id,
+                totals["skipped"], error_count, totals["records_read"], max(0,int((datetime.fromisoformat(finished_at)-datetime.fromisoformat(started_at)).total_seconds()*1000)), __import__("json").dumps(source_results,ensure_ascii=False), error_summary, finished_at, run_id,
             ),
         )
         recent_records = list_recent_records(db, limit=50)
@@ -486,6 +504,125 @@ def import_data_hub_leads(request: Request):
         },
         "records": recent_records,
     }
+
+
+
+
+# =========================================================
+# DATA HUB — EXPLORAÇÃO, MAPEAMENTO, QUALIDADE E AUDITORIA
+# =========================================================
+
+@app.get("/admin/data-hub", response_class=HTMLResponse)
+def data_hub_page(request: Request):
+    username=current_user(request)
+    if not username: return login_redirect()
+    return templates.TemplateResponse(request=request,name="data_hub.html",
+        context={"request":request,"username":username})
+
+
+@app.get("/api/admin/data-hub/records")
+def api_dh_records(request: Request, source: str|None=None, quality: str|None=None,
+                   search: str|None=None, limit: int=200):
+    if not current_user(request): return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db: return {"records":list_records(db,source=source,quality=quality,search=search,limit=limit)}
+
+
+@app.get("/api/admin/data-hub/records/{record_id}")
+def api_dh_record(request: Request, record_id: str):
+    if not current_user(request): return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:
+        record=get_record(db,record_id)
+        if not record: return JSONResponse({"detail":"Registro não encontrado."},status_code=404)
+        history=db.execute("""SELECT id,provider,operation,status,records_read,records_created,
+            records_updated,records_skipped,records_errors,source_summary_json,started_at,finished_at,duration_ms
+            FROM sync_runs WHERE id=?""",(record.get("last_import_run_id"),)).fetchall()
+        related=[m for m in find_duplicates(db) if record_id in (m["record_a"]["id"],m["record_b"]["id"])]
+        field_mappings=get_mappings(db,record["source"])
+    return {"record":record,"field_mappings":field_mappings,
+            "import_history":[dict(x) for x in history],"possible_duplicates":related}
+
+
+@app.get("/api/admin/data-hub/mappings")
+def api_dh_mappings(request: Request, provider: str|None=None):
+    if not current_user(request): return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:return {"mappings":get_mappings(db,provider)}
+
+
+@app.put("/api/admin/data-hub/mappings")
+async def api_dh_update_mapping(request: Request):
+    username=current_user(request)
+    if not username:return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    payload=await request.json()
+    provider=payload.get("provider"); canonical=payload.get("canonical_field")
+    if provider not in ("salesforce","bitrix24") or not canonical:
+        return JSONResponse({"detail":"Mapeamento inválido."},status_code=400)
+    from data_hub.mapping import mapping_for
+    if canonical not in mapping_for(provider):
+        return JSONResponse({"detail":"Campo canônico não permitido."},status_code=400)
+    source_field=payload.get("source_field")
+    if source_field is not None and (not isinstance(source_field,str) or len(source_field)>120):
+        return JSONResponse({"detail":"Campo de origem inválido."},status_code=400)
+    with get_db() as db:update_mapping(db,provider,canonical,source_field,payload.get("value_type","text"),payload.get("enabled",True))
+    write_audit(username,"data_hub_mapping_updated","data_hub",f"{provider}:{canonical}",
+                f"source_field={source_field}; enabled={bool(payload.get('enabled',True))}")
+    return {"status":"saved"}
+
+
+@app.get("/api/admin/data-hub/duplicates")
+def api_dh_duplicates(request: Request):
+    if not current_user(request):return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:return {"matches":find_duplicates(db)}
+
+
+@app.post("/api/admin/data-hub/duplicates/decision")
+async def api_dh_duplicate_decision(request: Request):
+    username=current_user(request)
+    if not username:return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    payload=await request.json()
+    try:
+        with get_db() as db:save_match_decision(db,payload["record_a"],payload["record_b"],payload["decision"],username,payload.get("reason"))
+    except (KeyError,ValueError,sqlite3.IntegrityError) as exc:
+        return JSONResponse({"detail":str(exc)},status_code=400)
+    write_audit(username,"data_hub_duplicate_decision","data_hub",
+                f"{payload.get('record_a')}:{payload.get('record_b')}",
+                f"decision={payload.get('decision')}; reason={payload.get('reason','')}")
+    return {"status":"saved"}
+
+
+@app.get("/api/admin/data-hub/compare")
+def api_dh_compare(request: Request):
+    if not current_user(request):return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:return compare_sources(db)
+
+
+@app.get("/api/admin/data-hub/quality")
+def api_dh_quality(request: Request):
+    if not current_user(request):return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:
+        rows=list_records(db,limit=500)
+    counts={}
+    for r in rows:
+        for flag in r.get("quality_flags",[]):counts[flag]=counts.get(flag,0)+1
+    return {"total":len(rows),"with_issues":sum(bool(r.get("quality_flags")) for r in rows),
+            "issue_counts":counts,"records":[r for r in rows if r.get("quality_flags")]}
+
+
+@app.get("/api/admin/data-hub/history")
+def api_dh_history(request: Request, limit: int=100):
+    if not current_user(request):return JSONResponse({"detail":"Não autenticado."},status_code=401)
+    with get_db() as db:
+        runs=db.execute("""SELECT id,provider,operation,status,records_read,records_created,
+            records_updated,records_skipped,records_ignored,records_errors,error_message,
+            source_summary_json,started_at,finished_at,duration_ms FROM sync_runs
+            ORDER BY id DESC LIMIT ?""",(max(1,min(limit,300)),)).fetchall()
+        errors=db.execute("SELECT run_id,provider,external_id,message,created_at FROM data_hub_import_errors ORDER BY id DESC LIMIT 300").fetchall()
+    run_items=[]
+    for row in runs:
+        item=dict(row)
+        try:item["sources"]=__import__("json").loads(item.get("source_summary_json") or "{}")
+        except (TypeError,ValueError):item["sources"]={}
+        run_items.append(item)
+    return {"runs":run_items,"errors":[dict(e) for e in errors]}
 
 
 # =========================================================
