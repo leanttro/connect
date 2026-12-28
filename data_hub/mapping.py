@@ -71,3 +71,26 @@ def mapping_for(provider: str) -> dict:
     if provider not in FIELD_MAPPINGS:
         raise ValueError(f"Provedor sem mapeamento: {provider}")
     return dict(FIELD_MAPPINGS[provider])
+
+
+# Contratos canônicos preparados para as próximas entidades. Os conectores atuais
+# importam Leads; estes campos não afirmam equivalência automática entre CRMs.
+CANONICAL_ENTITY_FIELDS = {
+    "lead": tuple(FIELD_MAPPINGS["salesforce"].keys()),
+    "contact": (
+        "external_id", "first_name", "middle_name", "last_name", "name",
+        "email", "phone", "mobile_phone", "company_external_id",
+        "owner_external_id", "title", "department", "status",
+        "source_created_at", "source_updated_at",
+    ),
+    "company": (
+        "external_id", "name", "website", "industry", "phone",
+        "city", "state", "country", "postal_code", "description",
+        "owner_external_id", "source_created_at", "source_updated_at",
+    ),
+    "opportunity": (
+        "external_id", "name", "amount", "currency", "stage",
+        "status", "probability", "close_date", "company_external_id",
+        "owner_external_id", "source_created_at", "source_updated_at",
+    ),
+}
