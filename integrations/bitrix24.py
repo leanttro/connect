@@ -10,8 +10,10 @@ class Bitrix24Error(Exception):
 class Bitrix24Client:
     PAGE_SIZE = 50
     LEAD_FIELDS = [
-        "ID", "TITLE", "NAME", "LAST_NAME", "COMPANY_TITLE",
-        "EMAIL", "PHONE", "STATUS_ID", "SOURCE_ID", "DATE_CREATE", "DATE_MODIFY",
+        "ID", "TITLE", "NAME", "LAST_NAME", "SECOND_NAME", "POST",
+        "COMPANY_TITLE", "EMAIL", "PHONE", "WEB", "ASSIGNED_BY_ID",
+        "ADDRESS_CITY", "ADDRESS_REGION", "ADDRESS_COUNTRY", "ADDRESS_POSTAL_CODE",
+        "COMMENTS", "STATUS_ID", "STATUS_SEMANTIC_ID", "SOURCE_ID", "SOURCE_DESCRIPTION", "DATE_CREATE", "DATE_MODIFY",
     ]
 
     def __init__(self):
