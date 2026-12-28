@@ -108,7 +108,9 @@ class SalesforceClient:
     def get_recent_leads(self, limit: int = 5):
         limit = max(1, min(int(limit), 200))
         soql = (
-            "SELECT Id, Name, Company, Email, Phone, Status, LeadSource, CreatedDate, LastModifiedDate "
+            "SELECT Id, FirstName, LastName, Name, Title, Company, Email, Phone, MobilePhone, "
+            "Website, Industry, Rating, OwnerId, City, State, Country, PostalCode, Description, "
+            "Status, LeadSource, IsConverted, ConvertedDate, CreatedDate, LastModifiedDate "
             f"FROM Lead ORDER BY CreatedDate DESC LIMIT {limit}"
         )
         return self.query(soql)
